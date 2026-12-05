@@ -126,6 +126,12 @@ def rerank_with_ips_debias(
                 weight_clipped=was_clipped,
                 debiased_feedback=bounded_debiased,
                 final_rank_score=final_score,
+                thermal_risk_tier=cand.thermal_risk_tier,
+                heat_dose_c_hours=(
+                    cand.heat_exposure.heat_dose_c_hours if cand.heat_exposure is not None else 0.0
+                ),
+                freeze_version=guard_report.freeze_version,
+                policy_hash=guard_report.policy_hash,
             )
         )
 

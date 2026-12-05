@@ -120,12 +120,15 @@ class CellarRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/audit/summary":
-            summary = rt.audit_service.ledger_summary()
+            token = rt.freeze_service.current_state_token()
+            summary = rt.audit_service.ledger_summary(current_token=token)
             recent = rt.audit_service.recent_runs(limit=10)
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "summary": summary.to_dict(),
+                    "current_freeze_token": token.to_dict(),
+                    "stale_document_run_ids": rt.audit_service.list_stale_run_ids(token),
                     "recent_runs": recent,
                 },
             )
@@ -196,6 +199,11 @@ class CellarRequestHandler(BaseHTTPRequestHandler):
             "cellar_zone_temps_c": body.get(
                 "cellar_zone_temps_c",
                 dict(base.cellar_zone_temps_c) if base else {},
+            ),
+            "transit_hours": body.get("transit_hours", base.transit_hours if base else 24),
+            "transit_temp_segments_c": body.get(
+                "transit_temp_segments_c",
+                list(base.transit_temp_segments_c) if base else [],
             ),
         }
         return RouteThermalTelemetry.from_dict(merged)

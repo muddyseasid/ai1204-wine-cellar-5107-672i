@@ -67,9 +67,30 @@ class SommelierEvalLogService:
         """Run lot conservation check without persisting to SQLite."""
         return verify_lot_conservation(fusion_result, guard_report, debias_report)
 
-    def ledger_summary(self) -> AuditLedgerSummary:
-        """Return aggregate audit metrics across all persisted sommelier runs."""
-        return self._repo.summarize()
+    def ledger_summary(
+        self,
+        current_token: FreezeStateToken | None = None,
+    ) -> AuditLedgerSummary:
+        """Return aggregate audit metrics, flagging runs bound to superseded freeze versions."""
+        return self._repo.summarize(current_token=current_token)
+
+    def list_stale_run_ids(self, current_token: FreezeStateToken) -> list[str]:
+        """List audit runs whose freeze version/policy_hash no longer match the live manifest.
+
+        Upstream thermal threshold changes void the recommendations and intercept slips
+        produced under the old manifest; these documents must not be dispatched anymore.
+        """
+        with self._repo.store.read_session() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, freeze_version, policy_hash
+                FROM sommelier_audit_runs
+                WHERE freeze_version != ? OR policy_hash != ?
+                ORDER BY created_at DESC, run_id DESC
+                """,
+                (current_token.version, current_token.policy_hash),
+            ).fetchall()
+        return [str(row["run_id"]) for row in rows]
 
     def recent_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         """List recent persisted sommelier audit snapshots."""

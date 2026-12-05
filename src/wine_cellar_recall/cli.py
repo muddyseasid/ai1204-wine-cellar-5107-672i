@@ -179,6 +179,8 @@ class CellarRecallRuntime:
                 "intercepted_count": len(guard_rep.intercepted_slips),
                 "conflict_count": guard_rep.conflict_count,
                 "telemetry_quarantined": guard_rep.telemetry_quarantined,
+                "telemetry_error": guard_rep.telemetry_error,
+                "max_heat_dose_c_hours": round(guard_rep.max_heat_dose_c_hours, 4),
             },
             "ips_debias": {
                 "recommended_count": len(debias_rep.ranked_offers),
@@ -187,6 +189,7 @@ class CellarRecallRuntime:
                 "effective_sample_size": round(debias_rep.effective_sample_size, 4),
             },
             "conservation": audit_rec.conservation.to_dict(),
+            "thermal_risk_ledger": list(audit_rec.thermal_risk_ledger),
             "recommendations": list(audit_rec.recommendations),
             "embargo_slips": list(audit_rec.embargo_slips),
         }
@@ -250,12 +253,14 @@ def _execute_demo_with_db(db_file: Path, queries: list[dict[str, Any]]) -> dict[
         final_top_k=int(first_query.get("top_k", 5)),
     )
     cache_stats = runtime.fuser_service.cache_stats()
-    summary = runtime.audit_service.ledger_summary()
+    current_token = runtime.freeze_service.current_state_token()
+    summary = runtime.audit_service.ledger_summary(current_token=current_token)
     return {
         "mode": "demo",
         "wal_journal_mode": runtime.freeze_service.wal_journal_mode(),
         "initial_freeze_state": initial_token.to_dict(),
         "updated_freeze_state": updated_snap.state_token().to_dict(),
+        "stale_document_run_ids": runtime.audit_service.list_stale_run_ids(current_token),
         "cache_stats": cache_stats.to_dict(),
         "initial_runs": runs,
         "post_freeze_update_run": post_update_run,
@@ -323,7 +328,9 @@ def _execute_degraded_with_db(
             "stale_conflict_caught": stale_conflict_caught,
             "detail": conflict_detail,
         },
-        "ledger_summary": runtime.audit_service.ledger_summary().to_dict(),
+        "ledger_summary": runtime.audit_service.ledger_summary(
+            current_token=runtime.freeze_service.current_state_token()
+        ).to_dict(),
     }
 
 
@@ -445,6 +452,7 @@ def _run_custom_recall(db_file: Path, args: argparse.Namespace) -> dict[str, Any
         reefer_available=(not args.no_reefer) and base_tel.reefer_available,
         cellar_zone_temps_c=base_tel.cellar_zone_temps_c,
         transit_hours=base_tel.transit_hours,
+        transit_temp_segments_c=base_tel.transit_temp_segments_c,
     )
     return runtime.run_pipeline(
         query_id="CLI-CUSTOM-RECALL",

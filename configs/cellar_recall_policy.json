@@ -54,7 +54,16 @@
       "grand_cru_burgundy",
       "vintage_champagne",
       "aged_barolo"
-    ]
+    ],
+    "heat_baseline_c": 18.0,
+    "reefer_heat_dose_c_hours": 120.0,
+    "hard_heat_dose_c_hours": 240.0,
+    "category_heat_dose_caps_c_hours": {
+      "grand_cru_burgundy": 150.0,
+      "vintage_champagne": 130.0,
+      "aged_barolo": 160.0,
+      "classified_bordeaux": 200.0
+    }
   },
   "ips_debias": {
     "decay_eta": 0.85,

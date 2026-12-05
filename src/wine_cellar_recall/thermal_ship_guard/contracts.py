@@ -6,9 +6,47 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+class ThermalRiskTier:
+    """Explicit final-ranking thermal risk tiers separating ambient vs cold-chain risk."""
+
+    AMBIENT_LOW_RISK = "AMBIENT_LOW_RISK"
+    AMBIENT_ELEVATED = "AMBIENT_ELEVATED"
+    AMBIENT_HIGH_RISK_INTERCEPTED = "AMBIENT_HIGH_RISK_INTERCEPTED"
+    COLD_CHAIN_PROTECTED = "COLD_CHAIN_PROTECTED"
+    COLD_CHAIN_DAMAGE_CONTROLLED = "COLD_CHAIN_DAMAGE_CONTROLLED"
+    CUMULATIVE_HARD_CAP = "CUMULATIVE_HARD_CAP"
+    TELEMETRY_QUARANTINED = "TELEMETRY_QUARANTINED"
+
+
+@dataclass(frozen=True)
+class ThermalHeatExposure:
+    """Per-lot cumulative in-transit heat-dose record persisted for batch audit."""
+
+    route_code: str
+    transit_hours: int
+    heat_baseline_c: float
+    heat_dose_c_hours: float
+    reefer_dose_threshold_c_hours: float
+    hard_dose_cap_c_hours: float
+    temp_segment_count: int
+    profile_source: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "route_code": self.route_code,
+            "transit_hours": self.transit_hours,
+            "heat_baseline_c": round(self.heat_baseline_c, 4),
+            "heat_dose_c_hours": round(self.heat_dose_c_hours, 6),
+            "reefer_dose_threshold_c_hours": round(self.reefer_dose_threshold_c_hours, 6),
+            "hard_dose_cap_c_hours": round(self.hard_dose_cap_c_hours, 6),
+            "temp_segment_count": self.temp_segment_count,
+            "profile_source": self.profile_source,
+        }
+
+
 @dataclass(frozen=True)
 class ThermalGuardPolicy:
-    """Thermal cutoff limits and sensitive-wine cold-chain rules."""
+    """Thermal cutoff limits, cumulative heat-dose caps, and sensitive-wine cold-chain rules."""
 
     default_max_ambient_c: float = 26.0
     reefer_threshold_c: float = 22.0
@@ -17,6 +55,10 @@ class ThermalGuardPolicy:
     max_valid_temp_c: float = 65.0
     cellar_zone_limits_c: dict[str, float] = field(default_factory=dict)
     sensitive_categories: tuple[str, ...] = ()
+    heat_baseline_c: float = 18.0
+    reefer_heat_dose_c_hours: float = 120.0
+    hard_heat_dose_c_hours: float = 240.0
+    category_heat_dose_caps_c_hours: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "ThermalGuardPolicy":
@@ -24,6 +66,10 @@ class ThermalGuardPolicy:
         zone_limits = {
             str(k): float(v)
             for k, v in (raw.get("cellar_zone_limits_c") or {}).items()
+        }
+        category_caps = {
+            str(k): float(v)
+            for k, v in (raw.get("category_heat_dose_caps_c_hours") or {}).items()
         }
         return cls(
             default_max_ambient_c=float(raw.get("default_max_ambient_c", 26.0)),
@@ -33,6 +79,10 @@ class ThermalGuardPolicy:
             max_valid_temp_c=float(raw.get("max_valid_temp_c", 65.0)),
             cellar_zone_limits_c=zone_limits,
             sensitive_categories=tuple(str(x) for x in (raw.get("sensitive_categories") or ())),
+            heat_baseline_c=float(raw.get("heat_baseline_c", 18.0)),
+            reefer_heat_dose_c_hours=float(raw.get("reefer_heat_dose_c_hours", 120.0)),
+            hard_heat_dose_c_hours=float(raw.get("hard_heat_dose_c_hours", 240.0)),
+            category_heat_dose_caps_c_hours=category_caps,
         )
 
 
@@ -47,6 +97,7 @@ class RouteThermalTelemetry:
     reefer_available: bool = True
     cellar_zone_temps_c: dict[str, float | None] = field(default_factory=dict)
     transit_hours: int = 24
+    transit_temp_segments_c: tuple[dict[str, float], ...] = ()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RouteThermalTelemetry":
@@ -68,6 +119,28 @@ class RouteThermalTelemetry:
                 amb_val = float(raw_amb)
             except (TypeError, ValueError):
                 amb_val = float("nan")
+
+        raw_segments = data.get(
+            "transit_temp_segments_c",
+            data.get("transit_temp_segments", data.get("temp_profile_segments")),
+        )
+        segments: tuple[dict[str, float], ...] = ()
+        if isinstance(raw_segments, (list, tuple)):
+            normalized: list[dict[str, float]] = []
+            for item in raw_segments:
+                if not isinstance(item, dict):
+                    continue
+                temp_raw = item.get("temp_c", item.get("temp"))
+                hours_raw = item.get("hours", item.get("duration_hours"))
+                try:
+                    temp_val = float(temp_raw)
+                    hours_val = float(hours_raw)
+                except (TypeError, ValueError):
+                    temp_val = float("nan")
+                    hours_val = float("nan")
+                normalized.append({"temp_c": temp_val, "hours": hours_val})
+            segments = tuple(normalized)
+
         return cls(
             route_code=str(data.get("route_code") or data.get("destination_route") or "UNKNOWN-ROUTE"),
             destination_city=str(data.get("destination_city", "Unknown")),
@@ -76,6 +149,7 @@ class RouteThermalTelemetry:
             reefer_available=bool(data.get("reefer_available", True)),
             cellar_zone_temps_c=zone_temps,
             transit_hours=int(data.get("transit_hours", 24)),
+            transit_temp_segments_c=segments,
         )
 
 
@@ -118,6 +192,8 @@ class GuardedWineCandidate:
     ambient_temp_c: float
     cellar_temp_c: float | None
     conflict_trace: RuleConflictTrace
+    heat_exposure: ThermalHeatExposure | None = None
+    thermal_risk_tier: str = ThermalRiskTier.AMBIENT_LOW_RISK
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,6 +206,8 @@ class GuardedWineCandidate:
             "ambient_temp_c": round(self.ambient_temp_c, 2),
             "cellar_temp_c": round(self.cellar_temp_c, 2) if self.cellar_temp_c is not None else None,
             "conflict_trace": self.conflict_trace.to_dict(),
+            "heat_exposure": self.heat_exposure.to_dict() if self.heat_exposure is not None else None,
+            "thermal_risk_tier": self.thermal_risk_tier,
         }
 
 
@@ -149,6 +227,8 @@ class EmbargoInterceptSlip:
     reason: str
     ambient_temp_c: float | None
     conflict_trace: RuleConflictTrace
+    heat_exposure: ThermalHeatExposure | None = None
+    thermal_risk_tier: str = ThermalRiskTier.AMBIENT_HIGH_RISK_INTERCEPTED
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -164,6 +244,8 @@ class EmbargoInterceptSlip:
             "reason": self.reason,
             "ambient_temp_c": round(self.ambient_temp_c, 2) if self.ambient_temp_c is not None else None,
             "conflict_trace": self.conflict_trace.to_dict(),
+            "heat_exposure": self.heat_exposure.to_dict() if self.heat_exposure is not None else None,
+            "thermal_risk_tier": self.thermal_risk_tier,
         }
 
 
@@ -180,6 +262,8 @@ class ThermalGuardReport:
     intercepted_slips: tuple[EmbargoInterceptSlip, ...]
     conflict_count: int
     telemetry_quarantined: bool
+    telemetry_error: str | None = None
+    max_heat_dose_c_hours: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -192,6 +276,8 @@ class ThermalGuardReport:
             "intercepted_count": len(self.intercepted_slips),
             "conflict_count": self.conflict_count,
             "telemetry_quarantined": self.telemetry_quarantined,
+            "telemetry_error": self.telemetry_error,
+            "max_heat_dose_c_hours": round(self.max_heat_dose_c_hours, 6),
             "eligible_candidates": [c.to_dict() for c in self.eligible_candidates],
             "intercepted_slips": [s.to_dict() for s in self.intercepted_slips],
         }

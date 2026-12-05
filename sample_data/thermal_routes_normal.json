@@ -22,6 +22,11 @@
       "temp_unit": "C",
       "reefer_available": true,
       "transit_hours": 30,
+      "transit_temp_segments_c": [
+        {"segment": "sh-departure", "temp_c": 27.0, "hours": 6},
+        {"segment": "zhejiang-transit", "temp_c": 29.5, "hours": 10},
+        {"segment": "guangdong-arrival", "temp_c": 30.5, "hours": 14}
+      ],
       "cellar_zone_temps_c": {
         "BURGUNDY_VAULT_A": 13.8,
         "BORDEAUX_VAULT_B": 15.1,
@@ -37,6 +42,12 @@
       "temp_unit": "C",
       "reefer_available": true,
       "transit_hours": 36,
+      "transit_temp_segments_c": [
+        {"segment": "sh-departure", "temp_c": 24.0, "hours": 8},
+        {"segment": "hubei-transit", "temp_c": 26.5, "hours": 14},
+        {"segment": "chongqing-hot-hold", "temp_c": 28.0, "hours": 10},
+        {"segment": "chengdu-arrival", "temp_c": 23.5, "hours": 4}
+      ],
       "cellar_zone_temps_c": {
         "BURGUNDY_VAULT_A": 13.6,
         "BORDEAUX_VAULT_B": 15.0,

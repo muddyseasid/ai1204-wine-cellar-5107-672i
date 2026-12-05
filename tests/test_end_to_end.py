@@ -15,6 +15,7 @@ from pathlib import Path
 from wine_cellar_recall.cli import CellarRecallRuntime, main as cli_main
 from wine_cellar_recall.server import create_cellar_server
 from wine_cellar_recall.stock_freeze_sync import ThermalEmbargoRule
+from wine_cellar_recall.thermal_ship_guard import RouteThermalTelemetry
 
 
 def _http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:
@@ -363,6 +364,128 @@ class TestEndToEndCellarSystem(unittest.TestCase):
         snap = rt2.freeze_service.current_snapshot()
         self.assertEqual(snap.version, 2)
         self.assertIn("R-PERSIST", [r.rule_id for r in snap.rules])
+
+    def test_pipeline_records_per_lot_thermal_risk_ledger_with_conservation(self) -> None:
+        """Every recalled lot must appear exactly once in the persisted thermal risk ledger."""
+        rt = CellarRecallRuntime.from_sample_data(db_path=self.db_path)
+        tel = rt.routes_by_code["SH-CD-WEST"]
+        res = rt.run_pipeline(
+            query_id="HEAT-LEDGER-1",
+            query_text="勃艮第 波尔多 香槟 巴罗洛 矿物 高酸",
+            telemetry=tel,
+            final_top_k=4,
+        )
+        self.assertTrue(res["conservation"]["conservation_ok"])
+        self.assertTrue(res["conservation"]["thermal_reconciliation_ok"])
+
+        ledger = res["thermal_risk_ledger"]
+        recalled = res["conservation"]["unique_recalled_count"]
+        self.assertEqual(len(ledger), recalled)
+        ledger_lot_ids = [row["lot_id"] for row in ledger]
+        self.assertEqual(len(set(ledger_lot_ids)), len(ledger_lot_ids))
+
+        dispatched = [row for row in ledger if row["status"] == "DISPATCHED"]
+        embargoed = [row for row in ledger if row["status"] == "EMBARGOED"]
+        self.assertEqual(
+            len(dispatched),
+            res["conservation"]["eligible_recommended_count"]
+            + res["conservation"]["overflow_truncated_count"],
+        )
+        self.assertEqual(len(embargoed), res["conservation"]["embargo_intercepted_count"])
+        for row in ledger:
+            self.assertIsNotNone(row["heat_exposure"])
+            self.assertIn("heat_dose_c_hours", row["heat_exposure"])
+            self.assertTrue(row["thermal_risk_tier"])
+
+    def test_long_haul_warm_route_cumulative_dose_forces_reefer_or_embargo(self) -> None:
+        """Same-ish ambient as a short route, but cumulative dose drives the final decision."""
+        rt = CellarRecallRuntime.from_sample_data(db_path=self.db_path)
+        long_tel = rt.routes_by_code["SH-CD-WEST"]
+        res = rt.run_pipeline(
+            query_id="HEAT-LONG-1",
+            query_text="勃艮第 特级园 黑皮诺 花香 矿物",
+            telemetry=long_tel,
+            final_top_k=8,
+        )
+        self.assertGreater(res["thermal_guard"]["max_heat_dose_c_hours"], 0.0)
+        # Reefer is available on this route: hard-capped lots are rerouted, not silently dropped.
+        for rec in res["recommendations"]:
+            self.assertIn(rec["thermal_risk_tier"], ("COLD_CHAIN_PROTECTED", "COLD_CHAIN_DAMAGE_CONTROLLED", "AMBIENT_LOW_RISK", "AMBIENT_ELEVATED"))
+            self.assertIn("heat_dose_c_hours", rec)
+
+    def test_threshold_change_voids_stale_recommendations_and_slips(self) -> None:
+        """After upstream heat thresholds change, old final rankings/intercepts are flagged stale."""
+        rt = CellarRecallRuntime.from_sample_data(db_path=self.db_path)
+        tel = rt.routes_by_code["SH-BJ-NORTH"]
+        first = rt.run_pipeline(
+            query_id="STALE-1",
+            query_text="波尔多左岸 2016 黑醋栗",
+            telemetry=tel,
+            final_top_k=5,
+        )
+        self.assertEqual(first["freeze_state"]["version"], 1)
+
+        rt.freeze_service.upsert_rule(
+            expected_version=1,
+            new_rule=ThermalEmbargoRule(
+                "R-THRESHOLD-TIGHTEN",
+                "SH-BJ-NORTH",
+                "*",
+                "HARD_EMBARGO",
+                140,
+                21.0,
+                "上游热阈值收紧，旧终排与旧拦截单作废",
+            ),
+            updated_by="thermal-ops",
+            change_reason="threshold_drift_voids_prior_docs",
+        )
+        current_token = rt.freeze_service.current_state_token()
+        self.assertEqual(current_token.version, 2)
+
+        second = rt.run_pipeline(
+            query_id="STALE-2",
+            query_text="波尔多左岸 2016 黑醋栗",
+            telemetry=tel,
+            final_top_k=5,
+        )
+        self.assertEqual(second["freeze_state"]["version"], 2)
+        self.assertTrue(second["conservation"]["conservation_ok"])
+
+        stale_ids = rt.audit_service.list_stale_run_ids(current_token)
+        self.assertIn(first["run_id"], stale_ids)
+        self.assertNotIn(second["run_id"], stale_ids)
+
+        summary = rt.audit_service.ledger_summary(current_token=current_token)
+        self.assertEqual(summary.stale_document_run_count, 1)
+        self.assertEqual(summary.current_policy_hash, current_token.policy_hash)
+        self.assertEqual(summary.latest_freeze_version, 2)
+
+    def test_no_reefer_long_haul_embargoes_cumulative_cap_lots(self) -> None:
+        """Long warm route without reefer must hard-embargo lots breaching the cumulative cap."""
+        rt = CellarRecallRuntime.from_sample_data(db_path=self.db_path)
+        no_reefer_tel = RouteThermalTelemetry(
+            route_code="SH-GZ-SOUTH",
+            destination_city="Guangzhou",
+            ambient_temp=28.0,
+            temp_unit="C",
+            reefer_available=False,
+            transit_hours=30,
+        )
+        res = rt.run_pipeline(
+            query_id="HEAT-NOREEFER-1",
+            query_text="勃艮第 波尔多 香槟 黑皮诺 黑醋栗",
+            telemetry=no_reefer_tel,
+            final_top_k=6,
+        )
+        self.assertTrue(res["conservation"]["conservation_ok"])
+        cap_slips = [
+            s for s in res["embargo_slips"]
+            if s["trigger_rule_id"] in ("SYS-CUMULATIVE-HEAT-CAP-EMBARGO", "SYS-CUMULATIVE-HEAT-NO-REEFER")
+        ]
+        self.assertGreaterEqual(len(cap_slips), 1)
+        for slip in cap_slips:
+            self.assertEqual(slip["action"], "HARD_EMBARGO")
+            self.assertIsNotNone(slip["heat_exposure"])
 
 
 if __name__ == "__main__":

@@ -9,10 +9,10 @@
 - **M1 `vintage_lex_recall`**：支持中/英/法文重音折叠与葡萄酒产区同义词扩展的 BM25Okapi 文本召回，结合最大值平移 Log-Sum-Exp Softmax 抵御极端分值溢出。
 - **M2 `terroir_vec_recall`**：12 维风味与结构向量余弦检索，采用单趟 Welford 在线统计避免大偏移相消误差，并对零方差维度与零范数查询做防除零保护。
 - **M3 `cellar_score_fuser`**：RRF + 并列感知经验分位数多路融合，保障异构通道正仿射尺度不变性；支持空命中/单路失效平滑降级，并将结果缓存与 M6 冻结版本和策略哈希强绑定。
-- **M4 `thermal_ship_guard`**：恒温酒窖分区温度与夏季高温干线联动拦截，依据安全严格度格序裁决 `HARD_EMBARGO / TEMP_LOCK / CONDITIONAL_REEFER / ALLOW` 多规则冲突，缺失或越界遥测执行故障安全拦截。
+- **M4 `thermal_ship_guard`**：恒温酒窖分区温度与夏季高温干线联动拦截，依据安全严格度格序裁决 `HARD_EMBARGO / TEMP_LOCK / CONDITIONAL_REEFER / ALLOW` 多规则冲突；在瞬时气温之外积分**在途累积热剂量（°C·h，支持分段温度剖面）**，同等气温下对长途批次按冷链改配线/硬上限强制改配冷链或禁发，并对终排与拦截单输出常温/冷链热风险分层，缺失或越界遥测执行故障安全拦截。
 - **M5 `ips_vintage_debias`**：基于截断逆倾向权重（IPS / SNIPS）对放行酒款执行历史展示位置纠偏，严格隔离禁发批次并追踪 Top-K 溢出批次。
 - **M6 `stock_freeze_sync`**：基于 SQLite WAL 与 `BEGIN IMMEDIATE` 乐观锁 CAS 推进温区禁发清单版本，生成顺序无关的规范 SHA-256 策略哈希。
-- **M7 `sommelier_eval_log`**：核验召回、推荐、溢出与拦截批次的严格集合及数量守恒，持久化审计台账并支持原子 JSON 报告落盘。
+- **M7 `sommelier_eval_log`**：核验召回、推荐、溢出与拦截批次的严格集合及数量守恒，逐批对账在途热风险台账（每批热剂量与风险分层恰好入账一次），并将终排/拦截单绑定 `(freeze_version, policy_hash)`；上游热阈值变更后旧终排与旧拦截单自动标记为 stale 作废，持久化审计台账并支持原子 JSON 报告落盘。
 
 ## 快速开始（纯 Python 3.11 标准库）
 

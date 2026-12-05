@@ -162,7 +162,16 @@ class TestThermalShipGuard(unittest.TestCase):
     def test_sensitive_wine_without_reefer_escalates_to_embargo(self) -> None:
         snap = FreezeManifestSnapshot("m", 1, "h1", (), "ops", "2026-07-01T00:00:00Z")
         cand = _candidate("LOT-GC", "BURGUNDY_VAULT_A")
-        tel = RouteThermalTelemetry("SH-BJ-NORTH", "Beijing", 23.0, "C", reefer_available=False)
+        # Short 6h haul keeps cumulative heat dose (30 degree-hours) below the reefer line,
+        # isolating the sensitive-category no-reefer escalation path.
+        tel = RouteThermalTelemetry(
+            "SH-BJ-NORTH",
+            "Beijing",
+            23.0,
+            "C",
+            reefer_available=False,
+            transit_hours=6,
+        )
         rep = evaluate_thermal_guard(
             "Q-NOREEFER",
             [cand],

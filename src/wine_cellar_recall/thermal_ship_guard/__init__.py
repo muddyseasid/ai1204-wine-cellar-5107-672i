@@ -7,6 +7,8 @@ from wine_cellar_recall.thermal_ship_guard.contracts import (
     RuleConflictTrace,
     ThermalGuardPolicy,
     ThermalGuardReport,
+    ThermalHeatExposure,
+    ThermalRiskTier,
 )
 from wine_cellar_recall.thermal_ship_guard.service import ThermalShipGuardService
 
@@ -17,5 +19,7 @@ __all__ = [
     "RuleConflictTrace",
     "ThermalGuardPolicy",
     "ThermalGuardReport",
+    "ThermalHeatExposure",
+    "ThermalRiskTier",
     "ThermalShipGuardService",
 ]

@@ -75,6 +75,10 @@ class DebiasedWineOffer:
     weight_clipped: bool
     debiased_feedback: float
     final_rank_score: float
+    thermal_risk_tier: str = "AMBIENT_LOW_RISK"
+    heat_dose_c_hours: float = 0.0
+    freeze_version: int = 0
+    policy_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +94,10 @@ class DebiasedWineOffer:
             "weight_clipped": self.weight_clipped,
             "debiased_feedback": round(self.debiased_feedback, 6),
             "final_rank_score": round(self.final_rank_score, 6),
+            "thermal_risk_tier": self.thermal_risk_tier,
+            "heat_dose_c_hours": round(self.heat_dose_c_hours, 6),
+            "freeze_version": self.freeze_version,
+            "policy_hash": self.policy_hash,
         }
 
 

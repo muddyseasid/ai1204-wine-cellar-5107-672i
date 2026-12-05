@@ -1,4 +1,4 @@
-"""Multi-rule priority arbitration and closed-interval thermal cutoffs (TRAP-19, TRAP-25)."""
+"""Multi-rule priority arbitration, closed-interval thermal cutoffs, and cumulative heat-dose guard."""
 
 from __future__ import annotations
 
@@ -18,6 +18,14 @@ from wine_cellar_recall.thermal_ship_guard.contracts import (
     RuleConflictTrace,
     ThermalGuardPolicy,
     ThermalGuardReport,
+    ThermalHeatExposure,
+    ThermalRiskTier,
+)
+from wine_cellar_recall.thermal_ship_guard.heat_exposure import (
+    classify_thermal_risk_tier,
+    compute_heat_exposure,
+    parse_transit_segments,
+    validate_segment_ranges,
 )
 
 ACTION_SEVERITY: dict[str, int] = {
@@ -75,9 +83,11 @@ def _collect_triggered_rules(
     telemetry: RouteThermalTelemetry,
     manifest: FreezeManifestSnapshot,
     policy: ThermalGuardPolicy,
+    heat_exposure: ThermalHeatExposure,
 ) -> list[_CandidateDecisionRule]:
-    """Evaluate all manifest and safety-floor rules using closed-interval cutoffs (TRAP-25)."""
+    """Evaluate all manifest, safety-floor, and cumulative heat-dose rules via closed cutoffs."""
     triggered: list[_CandidateDecisionRule] = []
+    heat_dose = heat_exposure.heat_dose_c_hours
 
     # 1. Manifest rules from SQLite WAL (exact closed interval: ambient_c >= max_ambient_c).
     for rule in manifest.rules:
@@ -182,6 +192,62 @@ def _collect_triggered_rules(
                 )
             )
 
+    # 5. Cumulative in-transit heat-dose thresholds (same ambient, longer haul accumulates more damage).
+    if heat_dose >= heat_exposure.hard_dose_cap_c_hours:
+        if telemetry.reefer_available:
+            triggered.append(
+                _CandidateDecisionRule(
+                    rule_id="SYS-CUMULATIVE-HEAT-CAP-REEFER",
+                    action="CONDITIONAL_REEFER",
+                    priority=145,
+                    specificity=2,
+                    reason=(
+                        f"在途累计热剂量 {heat_dose:.1f}°C·h 达到硬上限 "
+                        f"{heat_exposure.hard_dose_cap_c_hours:.1f}°C·h，强制改配冷链冷藏车"
+                    ),
+                )
+            )
+        else:
+            triggered.append(
+                _CandidateDecisionRule(
+                    rule_id="SYS-CUMULATIVE-HEAT-CAP-EMBARGO",
+                    action="HARD_EMBARGO",
+                    priority=190,
+                    specificity=2,
+                    reason=(
+                        f"在途累计热剂量 {heat_dose:.1f}°C·h 达到硬上限 "
+                        f"{heat_exposure.hard_dose_cap_c_hours:.1f}°C·h 且无冷藏车可改配，禁止发运"
+                    ),
+                )
+            )
+    elif heat_dose >= heat_exposure.reefer_dose_threshold_c_hours:
+        if telemetry.reefer_available:
+            triggered.append(
+                _CandidateDecisionRule(
+                    rule_id="SYS-CUMULATIVE-HEAT-REEFER",
+                    action="CONDITIONAL_REEFER",
+                    priority=70,
+                    specificity=2,
+                    reason=(
+                        f"在途累计热剂量 {heat_dose:.1f}°C·h 达到冷链改配线 "
+                        f"{heat_exposure.reefer_dose_threshold_c_hours:.1f}°C·h，改配冷藏车"
+                    ),
+                )
+            )
+        else:
+            triggered.append(
+                _CandidateDecisionRule(
+                    rule_id="SYS-CUMULATIVE-HEAT-NO-REEFER",
+                    action="HARD_EMBARGO",
+                    priority=170,
+                    specificity=2,
+                    reason=(
+                        f"在途累计热剂量 {heat_dose:.1f}°C·h 超过冷链改配线 "
+                        f"{heat_exposure.reefer_dose_threshold_c_hours:.1f}°C·h 且无冷藏车，禁止常温发运"
+                    ),
+                )
+            )
+
     if not triggered:
         triggered.append(
             _CandidateDecisionRule(
@@ -231,6 +297,59 @@ def arbitrate_rule_conflicts(
     return winner, trace
 
 
+def _build_quarantine_report(
+    query_id: str,
+    candidates: Sequence[FusedWineCandidate],
+    telemetry: RouteThermalTelemetry,
+    manifest: FreezeManifestSnapshot,
+    telemetry_err: str,
+) -> ThermalGuardReport:
+    """TRAP-25 fail-closed: invalid/missing ambient or segment telemetry quarantines every lot."""
+    slips: list[EmbargoInterceptSlip] = []
+    for idx, cand in enumerate(candidates, 1):
+        trace = RuleConflictTrace(
+            lot_id=cand.lot_id,
+            winning_rule_id="SYS-FAIL-CLOSED-TELEMETRY",
+            winning_action="HARD_EMBARGO",
+            winning_priority=999,
+            matched_rule_ids=("SYS-FAIL-CLOSED-TELEMETRY",),
+            overridden_rule_ids=(),
+            conflict_detected=False,
+            resolution_note=f"fail_closed:{telemetry_err}",
+        )
+        slips.append(
+            EmbargoInterceptSlip(
+                slip_id=f"SLIP-{manifest.version}-{idx:03d}-{cand.lot_id}",
+                lot_id=cand.lot_id,
+                wine_name=cand.wine_name,
+                cellar_zone=cand.cellar_zone,
+                route_code=telemetry.route_code,
+                freeze_version=manifest.version,
+                policy_hash=manifest.policy_hash,
+                action="HARD_EMBARGO",
+                trigger_rule_id="SYS-FAIL-CLOSED-TELEMETRY",
+                reason=f"温控遥测缺失或异常({telemetry_err})，执行故障安全拦截",
+                ambient_temp_c=None,
+                conflict_trace=trace,
+                heat_exposure=None,
+                thermal_risk_tier=ThermalRiskTier.TELEMETRY_QUARANTINED,
+            )
+        )
+    return ThermalGuardReport(
+        query_id=query_id,
+        route_code=telemetry.route_code,
+        freeze_version=manifest.version,
+        policy_hash=manifest.policy_hash,
+        input_candidate_count=len(candidates),
+        eligible_candidates=(),
+        intercepted_slips=tuple(slips),
+        conflict_count=0,
+        telemetry_quarantined=True,
+        telemetry_error=telemetry_err,
+        max_heat_dose_c_hours=0.0,
+    )
+
+
 def evaluate_thermal_guard(
     query_id: str,
     candidates: Sequence[FusedWineCandidate],
@@ -246,56 +365,39 @@ def evaluate_thermal_guard(
         telemetry.temp_unit,
         policy,
     )
+    if telemetry_err is not None or ambient_c is None:
+        return _build_quarantine_report(query_id, candidates, telemetry, manifest, telemetry_err or "unknown")
+
+    # Explicit multi-segment profiles get the same physical-range fail-closed treatment.
+    if telemetry.transit_temp_segments_c:
+        segments, segment_err = parse_transit_segments(telemetry.transit_temp_segments_c)
+        if segment_err is not None:
+            return _build_quarantine_report(
+                query_id, candidates, telemetry, manifest, segment_err
+            )
+        range_err = validate_segment_ranges(segments, policy)
+        if range_err is not None:
+            return _build_quarantine_report(
+                query_id, candidates, telemetry, manifest, range_err
+            )
 
     eligible: list[GuardedWineCandidate] = []
     slips: list[EmbargoInterceptSlip] = []
     conflict_count = 0
-
-    if telemetry_err is not None or ambient_c is None:
-        # TRAP-25 fail-closed: invalid or missing thermal telemetry quarantines all lots.
-        for idx, cand in enumerate(candidates, 1):
-            trace = RuleConflictTrace(
-                lot_id=cand.lot_id,
-                winning_rule_id="SYS-FAIL-CLOSED-TELEMETRY",
-                winning_action="HARD_EMBARGO",
-                winning_priority=999,
-                matched_rule_ids=("SYS-FAIL-CLOSED-TELEMETRY",),
-                overridden_rule_ids=(),
-                conflict_detected=False,
-                resolution_note=f"fail_closed:{telemetry_err}",
-            )
-            slips.append(
-                EmbargoInterceptSlip(
-                    slip_id=f"SLIP-{manifest.version}-{idx:03d}-{cand.lot_id}",
-                    lot_id=cand.lot_id,
-                    wine_name=cand.wine_name,
-                    cellar_zone=cand.cellar_zone,
-                    route_code=telemetry.route_code,
-                    freeze_version=manifest.version,
-                    policy_hash=manifest.policy_hash,
-                    action="HARD_EMBARGO",
-                    trigger_rule_id="SYS-FAIL-CLOSED-TELEMETRY",
-                    reason=f"温控遥测缺失或异常({telemetry_err})，执行故障安全拦截",
-                    ambient_temp_c=None,
-                    conflict_trace=trace,
-                )
-            )
-        return ThermalGuardReport(
-            query_id=query_id,
-            route_code=telemetry.route_code,
-            freeze_version=manifest.version,
-            policy_hash=manifest.policy_hash,
-            input_candidate_count=len(candidates),
-            eligible_candidates=(),
-            intercepted_slips=tuple(slips),
-            conflict_count=0,
-            telemetry_quarantined=True,
-        )
+    max_heat_dose = 0.0
 
     slip_seq = 0
     for cand in candidates:
         cellar_temp = telemetry.cellar_zone_temps_c.get(cand.cellar_zone)
         lot_cat = categories.get(cand.lot_id, "standard_fine_wine")
+        heat_exposure = compute_heat_exposure(
+            telemetry=telemetry,
+            policy=policy,
+            ambient_c=ambient_c,
+            lot_category=lot_cat,
+        )
+        max_heat_dose = max(max_heat_dose, heat_exposure.heat_dose_c_hours)
+
         matched_rules = _collect_triggered_rules(
             candidate=cand,
             lot_category=lot_cat,
@@ -304,6 +406,7 @@ def evaluate_thermal_guard(
             telemetry=telemetry,
             manifest=manifest,
             policy=policy,
+            heat_exposure=heat_exposure,
         )
         winner, trace = arbitrate_rule_conflicts(cand.lot_id, matched_rules)
         if trace.conflict_detected:
@@ -325,6 +428,12 @@ def evaluate_thermal_guard(
                     reason=winner.reason,
                     ambient_temp_c=ambient_c,
                     conflict_trace=trace,
+                    heat_exposure=heat_exposure,
+                    thermal_risk_tier=classify_thermal_risk_tier(
+                        heat_exposure,
+                        dispatch_mode="BLOCKED",
+                        intercepted=True,
+                    ),
                 )
             )
         else:
@@ -340,6 +449,12 @@ def evaluate_thermal_guard(
                     ambient_temp_c=ambient_c,
                     cellar_temp_c=cellar_temp,
                     conflict_trace=trace,
+                    heat_exposure=heat_exposure,
+                    thermal_risk_tier=classify_thermal_risk_tier(
+                        heat_exposure,
+                        dispatch_mode=mode,
+                        intercepted=False,
+                    ),
                 )
             )
 
@@ -353,4 +468,6 @@ def evaluate_thermal_guard(
         intercepted_slips=tuple(slips),
         conflict_count=conflict_count,
         telemetry_quarantined=False,
+        telemetry_error=None,
+        max_heat_dose_c_hours=max_heat_dose,
     )

@@ -19,6 +19,8 @@ class ConservationAuditCheck:
     embargo_leak_lots: tuple[str, ...] = field(default_factory=tuple)
     missing_lots: tuple[str, ...] = field(default_factory=tuple)
     phantom_lots: tuple[str, ...] = field(default_factory=tuple)
+    thermal_reconciliation_ok: bool = True
+    thermal_missing_lots: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -31,6 +33,8 @@ class ConservationAuditCheck:
             "embargo_leak_lots": list(self.embargo_leak_lots),
             "missing_lots": list(self.missing_lots),
             "phantom_lots": list(self.phantom_lots),
+            "thermal_reconciliation_ok": self.thermal_reconciliation_ok,
+            "thermal_missing_lots": list(self.thermal_missing_lots),
         }
 
 
@@ -51,6 +55,7 @@ class SommelierAuditRecord:
     recommendations: tuple[dict[str, Any], ...]
     embargo_slips: tuple[dict[str, Any], ...]
     created_at: str
+    thermal_risk_ledger: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +71,7 @@ class SommelierAuditRecord:
             "conservation": self.conservation.to_dict(),
             "recommendations": list(self.recommendations),
             "embargo_slips": list(self.embargo_slips),
+            "thermal_risk_ledger": [dict(item) for item in self.thermal_risk_ledger],
             "created_at": self.created_at,
         }
 
@@ -83,6 +89,8 @@ class AuditLedgerSummary:
     total_overflow: int
     latest_freeze_version: int
     route_counts: dict[str, int] = field(default_factory=dict)
+    current_policy_hash: str = ""
+    stale_document_run_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,4 +103,6 @@ class AuditLedgerSummary:
             "total_overflow": self.total_overflow,
             "latest_freeze_version": self.latest_freeze_version,
             "route_counts": dict(self.route_counts),
+            "current_policy_hash": self.current_policy_hash,
+            "stale_document_run_count": self.stale_document_run_count,
         }

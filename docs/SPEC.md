@@ -44,6 +44,33 @@ M6 stock_freeze_sync  ──┴────────────────�
 - `specificity`：精确线路 `+2`，精确温区 `+1`，通配符 `+0`。
 - 边界规则：沿途气温与酒窖实测温度均采用 `>=` 闭区间触发；温度遥测缺失、`NaN`/`Inf` 或超出 `[-30°C, 65°C]` 物理范围时，触发故障安全拦截 `SYS-FAIL-CLOSED-TELEMETRY`。
 
+### 2.3.1 在途累积热损伤模型（M4 `thermal_ship_guard.heat_exposure`）
+
+瞬时气温只描述发车瞬间的单点读数，长途温热线路即使全程低于瞬时阈值，也可能累积足够的热损伤使名庄变质。M4 在瞬时裁决之外，对每批酒积分在途累积热剂量：
+
+- 热剂量：`heat_dose_c_hours = Σ_segments max(segment_temp_c − heat_baseline_c, 0) × hours`（单位 °C·h，度-小时）。
+- 遥测剖面：优先使用 `transit_temp_segments_c` 分段剖面逐段积分；缺省时以 `ambient_temp` 沿 `transit_hours` 做恒温回退剖面（`AMBIENT_FLAT_FALLBACK`）。
+- 分段剖面中任一温度缺失、非数值、非有限或超出物理范围，整体触发故障安全拦截，不允许带病放行。
+- 三级热剂量阈值（均闭区间 `>=` 触发）：
+  - `reefer_heat_dose_c_hours`：达线且有冷藏车 → `SYS-CUMULATIVE-HEAT-REEFER`（`CONDITIONAL_REEFER`）；无冷藏车 → `SYS-CUMULATIVE-HEAT-NO-REEFER`（`HARD_EMBARGO`）。
+  - 硬上限 `hard_heat_dose_c_hours`（及 `category_heat_dose_caps_c_hours` 中温敏类别更严上限）：达线且有冷藏车 → `SYS-CUMULATIVE-HEAT-CAP-REEFER` 强制改配冷链；无冷藏车 → `SYS-CUMULATIVE-HEAT-CAP-EMBARGO` 禁止发运。
+  - 同等气温下，长途批次因 `transit_hours`/分段更长而累积更多热剂量，可能在短途批次仍放行时被改配或禁发。
+- 系统累积规则与 manifest 规则同入 §2.3 格序裁决；manifest 中显式的 `HARD_EMBARGO` 仍按严重度优先（上游已明确停发的线路禁发），无 manifest 硬停发约束时由系统累积规则决定改配冷链或禁发，两种结局均满足"触上限须禁发或改配冷链"。
+
+### 2.3.2 终排热风险分层（M4/M5）
+
+召回后的终排（`DebiasedWineOffer`）与拦截单（`EmbargoInterceptSlip`）均携带 `thermal_risk_tier`，显式区分常温与冷链风险，不再只凭瞬时气温：
+
+| 分层 | 含义 |
+| --- | --- |
+| `AMBIENT_LOW_RISK` | 常温保温发运，累积剂量低于冷链改配线 |
+| `AMBIENT_ELEVATED` | 常温但热剂量已偏高（达冷链改配线） |
+| `AMBIENT_HIGH_RISK_INTERCEPTED` | 因常温侧规则（瞬时/温区/无冷藏车）被拦截 |
+| `COLD_CHAIN_PROTECTED` | 冷链冷藏车发运，热剂量未触硬上限 |
+| `COLD_CHAIN_DAMAGE_CONTROLLED` | 累积热剂量触硬上限，强制改配冷链以控损 |
+| `CUMULATIVE_HARD_CAP` | 累积热剂量触硬上限且无冷链可改配，硬禁发 |
+| `TELEMETRY_QUARANTINED` | 遥测缺失/异常，故障安全全量暂扣 |
+
 ### 2.4 守恒不变式（M7 `sommelier_eval_log`）
 
 对单次选酒推荐与禁发联动运行，必须严格满足：
@@ -51,6 +78,8 @@ M6 stock_freeze_sync  ──┴────────────────�
 1. 集合互不相交：`embargoed_ids ∩ (recommended_ids ∪ overflow_ids) = ∅` 且 `recommended_ids ∩ overflow_ids = ∅`。
 2. 集合守恒：`recalled_ids = recommended_ids ∪ overflow_ids ∪ embargoed_ids`。
 3. 计数守恒：`unique_recalled_count = eligible_recommended_count + embargo_intercepted_count + overflow_truncated_count`。
+4. 在途热风险逐批对账：每个召回批次必须在 `thermal_risk_ledger` 中恰好出现一次（`DISPATCHED` 或 `EMBARGOED`），且每批保留其 `heat_exposure`（热剂量、基线、阈值上限、剖面来源）；任何批次缺漏或幻影批次使 `thermal_reconciliation_ok = false`，进而 `conservation_ok = false`。
+5. 版本时效：M7 落账绑定 `(freeze_version, policy_hash)`。上游热阈值经 M6 提交变更后，旧 `(version, hash)` 下产生的终排与拦截单即被标记为 stale（`list_stale_run_ids` / `stale_document_run_count`），不得继续据其发出；新发运必须基于最新 manifest 重跑全链路。
 
 ## 3. HTTP API 路由清单
 
@@ -72,4 +101,4 @@ M6 stock_freeze_sync  ──┴────────────────�
 
 - `freeze_manifests`: 当前活跃温区/干线禁发清单主表（`manifest_key` 主键、`version`、`policy_hash`、`rules_json`）。
 - `freeze_change_history`: 版本推进历史表（`prev_version`、`new_version`、`policy_hash`、`change_reason`）。
-- `sommelier_audit_runs`: 侍酒师选酒与禁发审计台账表（`run_id`、`freeze_version`、各阶段计数、`conservation_ok`、`payload_json`）。
+- `sommelier_audit_runs`: 侍酒师选酒与禁发审计台账表（`run_id`、`freeze_version`、各阶段计数、`conservation_ok`、`payload_json`）。其中 `payload_json` 内嵌逐批 `thermal_risk_ledger`（每批在途热剂量、热风险分层、处置状态与触发规则）与带 `(freeze_version, policy_hash)` 版本戳的终排/拦截单，支持逐批热风险对账与旧单据作废识别。
